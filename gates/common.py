@@ -12,6 +12,8 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+from types import ModuleType
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -266,6 +268,48 @@ def audit_receipt_store(key: str, inputs: list[list[str]], result: Table) -> Non
     sign.sign(p, k, "receipt")
 
 
+_LAKE_PREWARM_LOCK = threading.Lock()
+_WARMED_LAKE_ROOTS: set[Path] = set()
+_FCNTL: ModuleType | None
+try:
+    import fcntl as _FCNTL
+except ImportError:  # pragma: no cover - Windows fallback
+    _FCNTL = None
+
+
+def ensure_lake_workspace_ready(proj: Path, timeout: int = 3600) -> None:
+    """Serialize & deduplicate cold Lake workspace initialization per resolved root.
+
+    Prevents concurrent G0 workers (G2-G5) from racing inside `.lake/packages/*/.git/index.lock`
+    on fresh clones without an initialized `.lake/` cache. Uses an in-process lock plus an
+    advisory POSIX flock under WORK when available.
+    """
+    resolved = proj.resolve()
+    if resolved in _WARMED_LAKE_ROOTS:
+        return
+    with _LAKE_PREWARM_LOCK:
+        if resolved in _WARMED_LAKE_ROOTS:
+            return
+        WORK.mkdir(parents=True, exist_ok=True)
+        lock_key = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:16]
+        lock_path = WORK / f"lake-prewarm-{lock_key}.lock"
+        with lock_path.open("a+", encoding="utf-8") as lf:
+            if _FCNTL is not None:
+                _FCNTL.flock(lf.fileno(), _FCNTL.LOCK_EX)
+            try:
+                if resolved not in _WARMED_LAKE_ROOTS:
+                    res = run(["lake", "env", "true"], resolved, timeout)
+                    if res.returncode != 0:
+                        raise GateError(
+                            f"lake workspace prewarm failed in {resolved}:\n"
+                            + (res.stdout + res.stderr)[-2000:]
+                        )
+                    _WARMED_LAKE_ROOTS.add(resolved)
+            finally:
+                if _FCNTL is not None:
+                    _FCNTL.flock(lf.fileno(), _FCNTL.LOCK_UN)
+
+
 def run_audit(t: Target) -> Table:
     """Run the Lean audit metaprogram on the target. Returns
     {"modules": [...], "decls": [...], "mode": ...}. Cached by input digest."""
@@ -286,6 +330,7 @@ def run_audit(t: Target) -> Table:
             cached = audit_receipt_lookup(key)
             if cached is not None:
                 return cached
+        ensure_lake_workspace_ready(proj, 3600)
         b = run(["lake", "build", *libs], proj, 3600)
         if b.returncode != 0:
             raise GateError("lake build failed:\n" + (b.stdout + b.stderr)[-3000:])
@@ -303,6 +348,7 @@ def run_audit(t: Target) -> Table:
 
 def run_audit_file(files: list[Path], host: Path) -> Table:
     """File mode: audit the constants defined in `files` (concatenated) inside `host`'s Lake env."""
+    ensure_lake_workspace_ready(host, 1800)
     body = (GATES / "audit_body.lean").read_text()
     key, inputs = "", []
     if reuse_possible() or record_possible():

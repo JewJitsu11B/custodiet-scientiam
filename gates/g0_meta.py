@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # the checkout root, for gates.common
-from gates.common import GATES, Report, Table, main_wrapper, toml_loads  # noqa: E402
+from gates.common import CUSTODES, GATES, Report, Table, ensure_lake_workspace_ready, main_wrapper, toml_loads  # noqa: E402
 
 # G0 is always cold: no gate it tests may reuse a verdict from a receipt (speed section, A30).
 os.environ["CUSTODES_COLD"] = "1"
@@ -81,6 +81,9 @@ def gate() -> int:
             rep.fail(f"{g['id']}: no must-pass fixture; a gate that always fails is not tested either")
         for c in cases:
             jobs.append((g["id"], script, g.get("arg", "--target"), c, g.get("case_file", "target.toml")))
+    lean_host = CUSTODES / "lean"
+    if any(gid in {"G2", "G3", "G4", "G5"} for gid, *_ in jobs) and lean_host.is_dir():
+        ensure_lake_workspace_ready(lean_host)
     with ThreadPoolExecutor(max_workers=4) as ex:
         results = list(ex.map(run_job, jobs))
     counts: dict[str, list[int]] = {}
